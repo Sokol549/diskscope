@@ -638,30 +638,35 @@ static std::string format_date(uint64_t ts) {
 
 static std::string fit_ascii(const std::string& s, int width) {
     if (width <= 0) return {};
-    if (static_cast<int>(s.size()) > width) return s.substr(0, static_cast<size_t>(width));
-    return s + std::string(static_cast<size_t>(width) - s.size(), ' ');
+    return utf8_fit_ellipsis(s, static_cast<size_t>(width));
 }
 
-static bool scan_ui(const std::string& path, Tree& out_tree) {
+struct ScanMeta {
+    std::string mode = "walk";
+    double elapsed_sec = 0.0;
+};
+
+static bool scan_ui(const std::string& path, Tree& out_tree, ScanMeta& meta) {
     FastScanner scanner;
+    auto t0 = std::chrono::steady_clock::now();
     std::thread worker([&]() {
         out_tree = scanner.scan(path);
     });
 
-    auto t0 = std::chrono::steady_clock::now();
     std::cout << "\x1b[2J\x1b[H";
     while (!scanner.done.load(std::memory_order_acquire)) {
         int w = 100, h = 30;
         get_terminal_size(w, h);
         auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        char tbuf[32];
+        std::snprintf(tbuf, sizeof(tbuf), "%.1f сек", elapsed);
         std::cout << "\x1b[H"
-                  << "DISKSCOPE C++ — СКАНИРОВАНИЕ\x1b[K\n\n"
-                  << "Объектов: " << scanner.scanned_count.load(std::memory_order_relaxed)
-                  << " | Время: " << std::fixed;
-        std::printf("%.1f сек", elapsed);
-        std::cout << "\x1b[K\n"
-                  << fit_ascii(scanner.get_current(), w - 1) << "\x1b[K\n\n"
-                  << "Esc — отмена\x1b[K\n"
+                  << "\x1b[1;96mDISKSCOPE C++\x1b[0m  \x1b[90m│\x1b[0m  СКАНИРОВАНИЕ\x1b[K\n"
+                  << "\x1b[90m" << repeat_utf8("─", static_cast<size_t>(std::max(1, w - 1))) << "\x1b[0m\x1b[K\n"
+                  << "Объектов: \x1b[1m" << scanner.scanned_count.load(std::memory_order_relaxed) << "\x1b[0m"
+                  << "  \x1b[90m│\x1b[0m  Время: \x1b[1;93m" << tbuf << "\x1b[0m\x1b[K\n"
+                  << "\x1b[90m" << fit_ascii(scanner.get_current(), w - 1) << "\x1b[0m\x1b[K\n\n"
+                  << "\x1b[7m Esc \x1b[0m отмена\x1b[K\n"
                   << std::flush;
         for (int i = 0; i < 6; ++i) {
             if (scanner.done.load(std::memory_order_acquire)) break;
@@ -672,6 +677,8 @@ static bool scan_ui(const std::string& path, Tree& out_tree) {
         }
     }
     worker.join();
+    meta.mode = scanner.scan_mode;
+    meta.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return !scanner.cancelled.load(std::memory_order_relaxed);
 }
 
@@ -681,15 +688,23 @@ struct FrameState {
     int offset = 0;
 };
 
+static const char* share_color(double share) {
+    if (share >= 0.20) return "\x1b[91m";  // ярко-красный
+    if (share >= 0.05) return "\x1b[93m";  // жёлтый
+    if (share >= 0.01) return "\x1b[96m";  // голубой
+    return "\x1b[90m";                     // серый для мелочи
+}
+
 static void run_tui(const std::string& start_path) {
     Tree tree;
-    if (!scan_ui(start_path, tree)) return;
+    ScanMeta meta;
+    if (!scan_ui(start_path, tree, meta)) return;
 
     std::vector<FrameState> stack{{0, 0, 0}};
     std::set<uint32_t> marked;
     std::string message;
 
-    std::cout << "\x1b[?1049h";  // alternate screen buffer
+    std::cout << "\x1b[?1049h\x1b[?25l";  // alternate screen buffer + скрыть курсор
     while (!stack.empty()) {
         auto& st = stack.back();
         const Node& node = tree.nodes[st.node_id];
@@ -702,7 +717,7 @@ static void run_tui(const std::string& start_path) {
 
         int w = 100, h = 30;
         get_terminal_size(w, h);
-        int rows = std::max(1, h - 12);
+        int rows = std::max(1, h - 10);
         if (visible.empty()) {
             st.selected = 0;
             st.offset = 0;
@@ -714,56 +729,116 @@ static void run_tui(const std::string& start_path) {
             }
         }
 
-        std::cout << "\x1b[H"
-                  << " DISKSCOPE C++\x1b[K\n"
-                  << " " << tree.full_path(st.node_id) << "\x1b[K\n"
-                  << " Размер: " << format_bytes(node.size)
-                  << " | Объектов: " << visible.size()
-                  << " | Ошибок доступа: " << node.errors << "\x1b[K\n"
-                  << std::string(static_cast<size_t>(std::max(1, w - 1)), '-') << "\x1b[K\n";
+        std::string sep = repeat_utf8("─", static_cast<size_t>(std::max(1, w - 1)));
+        char tbuf[32];
+        std::snprintf(tbuf, sizeof(tbuf), "%.2fс", meta.elapsed_sec);
 
-        int name_w = std::clamp(w - 42, 10, 42);
-        int bar_w = std::max(4, w - name_w - 36);
+        std::string cur_path = utf8_fit_ellipsis(tree.full_path(st.node_id), static_cast<size_t>(std::max(10, w - 4)));
+
+        // Заголовок
+        std::cout << "\x1b[H"
+                  << "\x1b[1;96m DISKSCOPE C++\x1b[0m  "
+                  << "\x1b[90m[" << meta.mode << " · " << tbuf << "]\x1b[0m"
+                  << "  \x1b[90m│\x1b[0m  Размер: \x1b[1;97m" << format_bytes(node.size) << "\x1b[0m"
+                  << "  \x1b[90m│\x1b[0m  Объектов: \x1b[1m" << visible.size() << "\x1b[0m"
+                  << (node.errors ? "  \x1b[91m│ Ошибок: " + std::to_string(node.errors) + "\x1b[0m" : "")
+                  << "\x1b[K\n"
+                  << "\x1b[1;97m " << cur_path << "\x1b[0m\x1b[K\n"
+                  << "\x1b[90m" << sep << "\x1b[0m\x1b[K\n";
+
+        // Ширины колонок в ПЕЧАТНЫХ КОЛОНКАХ (UTF-8), а не в байтах!
+        // Префикс: " [ ] ▸ " = 7 колонок
+        constexpr int kPrefixCols = 7;
+        constexpr int kSizeCols = 10;
+        constexpr int kPctCols = 7;
+        constexpr int kGaps = 3;  // пробелы между колонками
+        int avail = std::max(24, w - 1 - kPrefixCols - kSizeCols - kPctCols - kGaps);
+        int name_w = std::clamp(avail * 55 / 100, 14, 40);
+        int bar_w = std::max(6, avail - name_w);
+
+        // Заголовки колонок
+        std::cout << "\x1b[90m"
+                  << "       "
+                  << utf8_pad_right("Имя", static_cast<size_t>(name_w)) << " "
+                  << utf8_pad_left("Размер", kSizeCols) << " "
+                  << utf8_pad_left("Доля", kPctCols) << " "
+                  << "Заполненность"
+                  << "\x1b[0m\x1b[K\n";
 
         int end = std::min(static_cast<int>(visible.size()), st.offset + rows);
         for (int i = st.offset; i < end; ++i) {
             uint32_t cid = visible[i];
             const Node& ch = tree.nodes[cid];
             double share = node.size ? static_cast<double>(ch.size) / static_cast<double>(node.size) : 0.0;
-            int filled = static_cast<int>(share * bar_w + 0.5);
-            std::string bar(static_cast<size_t>(std::max(0, filled)), '#');
-            std::string chk = marked.count(cid) ? "[X]" : "[ ]";
-            std::string mk = ch.is_dir ? ">" : " ";
+            int filled = std::clamp(static_cast<int>(share * bar_w + 0.5), 0, bar_w);
+            int empty = bar_w - filled;
 
-            char line[512];
-            std::snprintf(line, sizeof(line), "%s %s %-*.*s %10s %5.1f%% %s",
-                          chk.c_str(), mk.c_str(),
-                          name_w, name_w, ch.name.c_str(),
-                          format_bytes(ch.size).c_str(),
-                          share * 100.0, bar.c_str());
+            bool is_sel = (i == st.selected);
+            bool is_mark = (marked.count(cid) != 0);
 
-            if (i == st.selected) {
-                std::cout << "\x1b[7m" << line << "\x1b[K\x1b[0m\n";
-            } else if (marked.count(cid)) {
-                std::cout << "\x1b[96m" << line << "\x1b[K\x1b[0m\n";
+            std::string chk = is_mark ? "[●]" : "[ ]";
+            std::string mk = ch.is_dir ? "▸" : " ";
+            std::string name_col = utf8_fit_ellipsis(ch.name, static_cast<size_t>(name_w));
+            std::string size_col = utf8_pad_left(format_bytes(ch.size), kSizeCols);
+
+            char pbuf[16];
+            std::snprintf(pbuf, sizeof(pbuf), "%5.1f%%", share * 100.0);
+            std::string pct_col = utf8_pad_left(pbuf, kPctCols);
+
+            std::string bar_filled = repeat_utf8("█", static_cast<size_t>(filled));
+            std::string bar_empty = repeat_utf8("░", static_cast<size_t>(empty));
+
+            if (is_sel) {
+                // Выделенная строка: ровная инверсия на всю ширину
+                std::cout << "\x1b[7;1m " << chk << " " << mk << " "
+                          << name_col << " " << size_col << " " << pct_col << " "
+                          << bar_filled << bar_empty
+                          << "\x1b[K\x1b[0m\n";
             } else {
-                std::cout << line << "\x1b[K\n";
+                const char* scol = share_color(share);
+                const char* chk_col = is_mark ? "\x1b[96;1m" : "\x1b[90m";
+                const char* mk_col = ch.is_dir ? "\x1b[96m" : "\x1b[90m";
+                const char* nm_col = is_mark ? "\x1b[96;1m" : (ch.is_dir ? "\x1b[1;97m" : "\x1b[37m");
+                std::cout << " "
+                          << chk_col << chk << "\x1b[0m "
+                          << mk_col << mk << "\x1b[0m "
+                          << nm_col << name_col << "\x1b[0m "
+                          << scol << size_col << "\x1b[0m "
+                          << scol << pct_col << "\x1b[0m "
+                          << scol << bar_filled << "\x1b[90m" << bar_empty << "\x1b[0m"
+                          << "\x1b[K\n";
             }
         }
         for (int i = end - st.offset; i < rows; ++i) {
             std::cout << "\x1b[K\n";
         }
-        std::cout << std::string(static_cast<size_t>(std::max(1, w - 1)), '-') << "\x1b[K\n"
-                  << "Space: отметить | X: удалить навсегда | B: корзина | R: обновить | Q: выход\x1b[K\n"
-                  << "Выбрано: " << marked.size() << "\x1b[K\n";
+
+        // Подвал
+        std::cout << "\x1b[90m" << sep << "\x1b[0m\x1b[K\n";
         if (!visible.empty()) {
             const Node& ch = tree.nodes[visible[st.selected]];
-            std::cout << " Создан: " << format_date(ch.created)
-                      << " | Изменён: " << format_date(ch.modified) << "\x1b[K\n";
+            std::cout << " \x1b[90mСоздан:\x1b[0m " << format_date(ch.created)
+                      << "  \x1b[90m│  Изменён:\x1b[0m " << format_date(ch.modified)
+                      << "  \x1b[90m│  Отмечено:\x1b[0m \x1b[96;1m" << marked.size() << "\x1b[0m"
+                      << "\x1b[K\n";
         } else {
             std::cout << "\x1b[K\n";
         }
-        std::cout << message << "\x1b[K\n" << std::flush;
+
+        std::cout << " \x1b[7m Space \x1b[0m отметить  "
+                  << "\x1b[7m Enter/→ \x1b[0m открыть  "
+                  << "\x1b[7m ←/Bksp \x1b[0m назад  "
+                  << "\x1b[7m X \x1b[0m удалить  "
+                  << "\x1b[7m B \x1b[0m корзина  "
+                  << "\x1b[7m R \x1b[0m обновить  "
+                  << "\x1b[7m Q \x1b[0m выход"
+                  << "\x1b[K\n";
+
+        if (!message.empty()) {
+            std::cout << " \x1b[1;93m" << message << "\x1b[0m\x1b[K" << std::flush;
+        } else {
+            std::cout << "\x1b[K" << std::flush;
+        }
         message.clear();
 
         std::string k = read_key();
@@ -841,11 +916,11 @@ static void run_tui(const std::string& start_path) {
             }
         } else if (k == "r") {
             marked.clear();
-            if (!scan_ui(tree.root_path, tree)) break;
+            if (!scan_ui(tree.root_path, tree, meta)) break;
             stack = {{0, 0, 0}};
         }
     }
-    std::cout << "\x1b[0m\x1b[?1049l" << std::flush;
+    std::cout << "\x1b[0m\x1b[?25h\x1b[?1049l" << std::flush;
 }
 
 }  // namespace ds

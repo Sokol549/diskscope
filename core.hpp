@@ -243,4 +243,67 @@ inline std::string format_bytes(uint64_t size) {
     return buf;
 }
 
+// Подсчитывает количество печатных колонок UTF-8 строки (кириллица = 1 колонка, а не 2 байта).
+inline size_t utf8_cols(std::string_view s) {
+    size_t cols = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if ((c & 0xC0) != 0x80) {
+            ++cols;
+        }
+    }
+    return cols;
+}
+
+// Обрезает UTF-8 строку по количеству отображаемых колонок (не разрезая многобайтовые символы).
+inline std::string utf8_trunc(std::string_view s, size_t max_cols) {
+    if (max_cols == 0) return {};
+    size_t cols = 0;
+    size_t i = 0;
+    while (i < s.size()) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        size_t char_len = 1;
+        if ((c & 0xE0) == 0xC0) char_len = 2;
+        else if ((c & 0xF0) == 0xE0) char_len = 3;
+        else if ((c & 0xF8) == 0xF0) char_len = 4;
+        if (cols + 1 > max_cols) break;
+        if (i + char_len > s.size()) break;
+        i += char_len;
+        ++cols;
+    }
+    return std::string(s.substr(0, i));
+}
+
+inline std::string utf8_pad_left(std::string_view s, size_t width) {
+    std::string t = utf8_trunc(s, width);
+    size_t cols = utf8_cols(t);
+    if (cols < width) {
+        return std::string(width - cols, ' ') + t;
+    }
+    return t;
+}
+
+inline std::string utf8_pad_right(std::string_view s, size_t width) {
+    std::string t = utf8_trunc(s, width);
+    size_t cols = utf8_cols(t);
+    if (cols < width) {
+        t.append(width - cols, ' ');
+    }
+    return t;
+}
+
+inline std::string utf8_fit_ellipsis(std::string_view s, size_t width) {
+    if (width == 0) return {};
+    if (utf8_cols(s) <= width) return utf8_pad_right(s, width);
+    if (width == 1) return "…";
+    return utf8_trunc(s, width - 1) + "…";
+}
+
+inline std::string repeat_utf8(std::string_view glyph, size_t count) {
+    std::string out;
+    out.reserve(glyph.size() * count);
+    for (size_t i = 0; i < count; ++i) out.append(glyph);
+    return out;
+}
+
 }  // namespace ds
