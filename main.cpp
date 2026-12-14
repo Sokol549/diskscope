@@ -495,10 +495,51 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// Удаление (итеративное, без пересканирования диска)
+// Удаление (итеративное, с живым прогрессом, без пересканирования диска)
 // ---------------------------------------------------------------------------
 
-static bool delete_tree_os(const std::string& path, uint64_t& removed_bytes, uint64_t& removed_count, std::string& err) {
+struct DeleteProgress {
+    uint64_t total_est = 0;
+    uint64_t removed_bytes = 0;
+    uint64_t removed_count = 0;
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point last_draw{};
+
+    void tick(const std::string& cur_path, bool force = false) {
+        auto now = std::chrono::steady_clock::now();
+        if (!force && last_draw.time_since_epoch().count() != 0) {
+            auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_draw).count();
+            if (diff < 80) return;
+        }
+        last_draw = now;
+
+        int w = 100, h = 30;
+        get_terminal_size(w, h);
+        double elapsed = std::chrono::duration<double>(now - t0).count();
+        double ratio = total_est ? std::min(1.0, static_cast<double>(removed_bytes) / static_cast<double>(total_est)) : 0.0;
+        int pct = static_cast<int>(ratio * 100.0 + 0.5);
+        int bar_w = std::clamp(w - 20, 12, 48);
+        int filled = std::clamp(static_cast<int>(ratio * bar_w + 0.5), 0, bar_w);
+
+        char tbuf[32];
+        std::snprintf(tbuf, sizeof(tbuf), "%.1f сек", elapsed);
+
+        std::cout << "\x1b[H"
+                  << "\x1b[1;91mDISKSCOPE C++\x1b[0m  \x1b[90m│\x1b[0m  \x1b[1;97mУДАЛЕНИЕ БЕЗ КОРЗИНЫ...\x1b[0m\x1b[K\n"
+                  << "\x1b[90m" << repeat_utf8("─", static_cast<size_t>(std::max(1, w - 1))) << "\x1b[0m\x1b[K\n"
+                  << " \x1b[91m" << repeat_utf8("█", static_cast<size_t>(filled))
+                  << "\x1b[90m" << repeat_utf8("░", static_cast<size_t>(bar_w - filled))
+                  << "\x1b[0m  \x1b[1;97m" << pct << "%\x1b[0m\x1b[K\n\n"
+                  << " Удалено: \x1b[1;97m" << format_bytes(removed_bytes) << "\x1b[0m / "
+                  << format_bytes(total_est)
+                  << "  \x1b[90m│\x1b[0m  Объектов: \x1b[1m" << removed_count << "\x1b[0m"
+                  << "  \x1b[90m│\x1b[0m  Время: \x1b[1;93m" << tbuf << "\x1b[0m\x1b[K\n"
+                  << " \x1b[90m" << utf8_fit_ellipsis(cur_path, static_cast<size_t>(std::max(10, w - 3))) << "\x1b[0m\x1b[K\n"
+                  << std::flush;
+    }
+};
+
+static bool delete_tree_os(const std::string& path, DeleteProgress& prog, std::string& err) {
 #ifdef _WIN32
     std::wstring wroot = utf8_to_wide(path);
     DWORD attr = GetFileAttributesW(wroot.c_str());
@@ -512,7 +553,7 @@ static bool delete_tree_os(const std::string& path, uint64_t& removed_bytes, uin
             ULARGE_INTEGER sz;
             sz.LowPart = fad.nFileSizeLow;
             sz.HighPart = fad.nFileSizeHigh;
-            removed_bytes += sz.QuadPart;
+            prog.removed_bytes += sz.QuadPart;
         }
         if (attr & FILE_ATTRIBUTE_DIRECTORY) {
             if (!RemoveDirectoryW(wroot.c_str())) {
@@ -525,7 +566,8 @@ static bool delete_tree_os(const std::string& path, uint64_t& removed_bytes, uin
                 return false;
             }
         }
-        ++removed_count;
+        ++prog.removed_count;
+        prog.tick(path);
         return true;
     }
 
@@ -552,22 +594,25 @@ static bool delete_tree_os(const std::string& path, uint64_t& removed_bytes, uin
                 stack.push_back(std::move(child));
             } else if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                 RemoveDirectoryW(child.c_str());
-                ++removed_count;
+                ++prog.removed_count;
+                prog.tick(wide_to_utf8(child));
             } else {
                 ULARGE_INTEGER sz;
                 sz.LowPart = ffd.nFileSizeLow;
                 sz.HighPart = ffd.nFileSizeHigh;
                 if (DeleteFileW(child.c_str())) {
-                    removed_bytes += sz.QuadPart;
-                    ++removed_count;
+                    prog.removed_bytes += sz.QuadPart;
+                    ++prog.removed_count;
                 }
+                prog.tick(wide_to_utf8(child));
             }
         } while (FindNextFileW(h, &ffd));
         FindClose(h);
     }
     for (auto it = dirs_postorder.rbegin(); it != dirs_postorder.rend(); ++it) {
         RemoveDirectoryW(it->c_str());
-        ++removed_count;
+        ++prog.removed_count;
+        prog.tick(wide_to_utf8(*it));
     }
     return true;
 #else
@@ -581,8 +626,9 @@ static bool delete_tree_os(const std::string& path, uint64_t& removed_bytes, uin
             err = "Не удалось удалить файл";
             return false;
         }
-        removed_bytes += static_cast<uint64_t>(st.st_size);
-        ++removed_count;
+        prog.removed_bytes += static_cast<uint64_t>(st.st_size);
+        ++prog.removed_count;
+        prog.tick(path);
         return true;
     }
     std::vector<std::string> stack{path};
@@ -603,16 +649,18 @@ static bool delete_tree_os(const std::string& path, uint64_t& removed_bytes, uin
                 stack.push_back(std::move(child));
             } else {
                 if (unlink(child.c_str()) == 0) {
-                    if (S_ISREG(cst.st_mode)) removed_bytes += static_cast<uint64_t>(cst.st_size);
-                    ++removed_count;
+                    if (S_ISREG(cst.st_mode)) prog.removed_bytes += static_cast<uint64_t>(cst.st_size);
+                    ++prog.removed_count;
                 }
+                prog.tick(child);
             }
         }
         closedir(dp);
     }
     for (auto it = dirs_postorder.rbegin(); it != dirs_postorder.rend(); ++it) {
         rmdir(it->c_str());
-        ++removed_count;
+        ++prog.removed_count;
+        prog.tick(*it);
     }
     return true;
 #endif
@@ -888,22 +936,24 @@ static void run_tui(const std::string& start_path) {
                       << "; размер: " << format_bytes(total_est)
                       << "\nНажмите Y для подтверждения, любую другую клавишу для отмены.\n" << std::flush;
             if (read_key() == "y") {
-                uint64_t freed_total = 0, del_count = 0, fails = 0;
+                DeleteProgress prog;
+                prog.total_est = total_est;
+                std::cout << "\x1b[2J\x1b[H";
+                prog.tick("Подготовка...", true);
+                uint64_t fails = 0;
                 for (uint32_t cid : targets) {
                     std::string fp = tree.full_path(cid);
-                    uint64_t fb = 0, fc = 0;
                     std::string err;
-                    if (delete_tree_os(fp, fb, fc, err)) {
+                    if (delete_tree_os(fp, prog, err)) {
                         tree.mark_deleted_and_subtract(cid, tree.nodes[cid].size);
-                        freed_total += fb;
-                        del_count += fc;
                     } else {
                         ++fails;
                     }
                 }
+                prog.tick("Готово", true);
                 marked.clear();
-                message = "Удалено без рескана: " + format_bytes(freed_total) +
-                          " (" + std::to_string(del_count) + " ф.), ошибок: " + std::to_string(fails);
+                message = "Удалено без рескана: " + format_bytes(prog.removed_bytes) +
+                          " (" + std::to_string(prog.removed_count) + " ф.), ошибок: " + std::to_string(fails);
             }
         } else if (k == "b") {
             std::cout << "\x1b[2J\x1b[H"
