@@ -1,4 +1,5 @@
 #include "core.hpp"
+#include "mft_windows.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -307,6 +308,7 @@ public:
     std::atomic<bool> cancelled{false};
     std::atomic<bool> done{false};
     std::atomic<uint64_t> scanned_count{0};
+    std::string scan_mode = "walk";
 
     std::string get_current() const {
         std::lock_guard<std::mutex> lk(status_mtx_);
@@ -315,6 +317,14 @@ public:
 
     Tree scan(const std::string& root_path) {
         Tree tree;
+#ifdef _WIN32
+        if (try_scan_ntfs_mft(root_path, tree, scanned_count, cancelled, status_mtx_, current_path_)) {
+            scan_mode = "NTFS MFT";
+            done.store(true, std::memory_order_release);
+            return tree;
+        }
+        scan_mode = "FindFirstFileExW";
+#endif
         tree.root_path = root_path;
         tree.nodes.reserve(65536);
         tree.emplace_node("", kInvalidNode, true);
@@ -858,6 +868,7 @@ int main(int argc, char** argv) {
                           std::chrono::steady_clock::now() - t0)
                           .count();
             std::cout << "Path: " << target << "\n"
+                      << "Mode: " << scanner.scan_mode << "\n"
                       << "Nodes: " << tree.nodes.size() << "\n"
                       << "Total size: " << ds::format_bytes(tree.nodes[0].size) << "\n"
                       << "Errors: " << tree.nodes[0].errors << "\n"
