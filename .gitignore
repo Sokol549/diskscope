@@ -1,0 +1,5 @@
+build/
+diskscope
+DiskScope.exe
+*.o
+*.pdb

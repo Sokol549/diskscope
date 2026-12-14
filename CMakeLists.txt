@@ -1,0 +1,20 @@
+cmake_minimum_required(VERSION 3.16)
+project(DiskScope LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+add_executable(DiskScope main.cpp)
+
+if(WIN32)
+    target_link_libraries(DiskScope PRIVATE shell32 ole32)
+    if(MINGW)
+        target_compile_options(DiskScope PRIVATE -O3 -Wall -Wextra)
+        target_link_options(DiskScope PRIVATE -static -s)
+    elseif(MSVC)
+        target_compile_options(DiskScope PRIVATE /O2 /utf-8 /W4)
+    endif()
+else()
+    target_compile_options(DiskScope PRIVATE -O3 -Wall -Wextra -pthread)
+    target_link_options(DiskScope PRIVATE -pthread)
+endif()
