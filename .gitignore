@@ -3,3 +3,20 @@ diskscope
 DiskScope.exe
 *.o
 *.pdb
+
+# Local secrets and sensitive data
+.env
+.env.*
+!.env.example
+!.env.*.example
+pass_cam.json
+*.pem
+*.key
+*.p12
+*.pfx
+*.kdbx
+*.xlsx
+*.xls
+*.doc
+*.docx
+*.csv
